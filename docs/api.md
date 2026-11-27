@@ -8,6 +8,7 @@
 | :--- | :--- |
 | `fetch()` | 按配置拉时间线，返回 `Vec<Post>` |
 | `fetch_timeline(cursor, since_id)` | 断点/增量拉取，返回 `TimelinePage` |
+| `fetch_timeline_with_progress(cursor, since_id, cb)` | 同上，并在各阶段回调 `FetchProgress` |
 | `fetch_post_detail(id, fresh_key)` | 拉单帖详情和评论（`None` 自动拿 key） |
 | `fetch_post_comments(id, fresh_key)` | 只拉单帖全部评论（已按时间排序） |
 | `fetch_post_freshkey(id)` | 查单帖刷新令牌、评论数与点赞数 |

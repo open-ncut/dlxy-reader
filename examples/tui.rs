@@ -1,15 +1,17 @@
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use dlxy_reader::{Post, SyncConfig, XiaoquanClient};
-use ratatui::layout::{Constraint, Direction, Layout};
+use dlxy_reader::{FetchProgress, Post, SyncConfig, XiaoquanClient};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 struct TerminalGuard(DefaultTerminal);
@@ -289,11 +291,209 @@ fn parse_config() -> Result<SyncConfig> {
     Ok(config)
 }
 
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+enum LoaderEvent {
+    Progress(FetchProgress),
+    Finished(dlxy_reader::Result<Vec<Post>>),
+}
+
+struct LoadingState {
+    total_pages: usize,
+    percent: u16,
+    status: String,
+    posts_loaded: usize,
+    started_at: Instant,
+}
+
+impl LoadingState {
+    fn new(total_pages: usize) -> Self {
+        Self {
+            total_pages,
+            percent: 0,
+            status: "正在连接服务器...".to_owned(),
+            posts_loaded: 0,
+            started_at: Instant::now(),
+        }
+    }
+
+    fn update(&mut self, progress: FetchProgress) {
+        match progress {
+            FetchProgress::FetchingFreshKey => {
+                self.percent = 0;
+                "正在获取访问令牌...".clone_into(&mut self.status);
+            }
+            FetchProgress::FetchingPage { page, total_pages } => {
+                self.total_pages = total_pages;
+                let pct = (page.saturating_sub(1) * 100) / total_pages.max(1);
+                self.percent = u16::try_from(pct.min(100)).unwrap_or(100);
+                self.status = format!("正在加载第 {page}/{total_pages} 页时间线...");
+            }
+            FetchProgress::FetchingComments {
+                page,
+                total_pages,
+                post_id,
+                comment_post_index,
+                comment_post_total,
+            } => {
+                self.total_pages = total_pages;
+                let page_sub =
+                    15 + (85 * comment_post_index.saturating_sub(1)) / comment_post_total.max(1);
+                let pct = (page.saturating_sub(1) * 100 + page_sub) / total_pages.max(1);
+                self.percent = u16::try_from(pct.min(100)).unwrap_or(100);
+                self.status = format!(
+                    "第 {page}/{total_pages} 页 · 拉取评论 ({comment_post_index}/{comment_post_total}) [#{post_id}]"
+                );
+            }
+            FetchProgress::PageCompleted {
+                page,
+                total_pages,
+                posts_loaded,
+            } => {
+                self.total_pages = total_pages;
+                self.posts_loaded = posts_loaded;
+                let pct = (page * 100) / total_pages.max(1);
+                self.percent = u16::try_from(pct.min(100)).unwrap_or(100);
+                self.status =
+                    format!("第 {page}/{total_pages} 页完成，已获取 {posts_loaded} 条帖子");
+            }
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame) {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(5), Constraint::Length(1)])
+            .split(frame.area());
+
+        let box_width = rows[0].width.saturating_sub(4).min(68);
+        let box_height = rows[0].height.min(9);
+        let area = centered_rect(rows[0], box_width, box_height);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title("正在加载校园墙");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+
+        let spinner_len = u128::try_from(SPINNER.len()).unwrap_or(1);
+        let spinner_idx =
+            usize::try_from((self.started_at.elapsed().as_millis() / 80) % spinner_len)
+                .unwrap_or(0);
+        let status = Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("{} ", SPINNER[spinner_idx]),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                self.status.as_str(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        frame.render_widget(status, chunks[0]);
+
+        let gauge = Gauge::default()
+            .gauge_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .percent(self.percent)
+            .label(format!("{}%", self.percent));
+        frame.render_widget(gauge, chunks[2]);
+
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        let meta = Paragraph::new(format!(
+            "目标 {} 页 · 已加载 {} 条帖子 · 已耗时 {elapsed:.1}s",
+            self.total_pages, self.posts_loaded
+        ))
+        .style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(meta, chunks[4]);
+
+        let help = Paragraph::new(" 正在加载...  q / Ctrl+C: 取消并退出")
+            .style(Style::default().fg(Color::Gray));
+        frame.render_widget(help, rows[1]);
+    }
+}
+
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn is_quit_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    code == KeyCode::Char('q')
+        || (modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c'))
+}
+
+fn run_loading(
+    terminal: &mut TerminalGuard,
+    rx: &mpsc::Receiver<LoaderEvent>,
+    total_pages: usize,
+) -> Result<Option<Vec<Post>>> {
+    let mut state = LoadingState::new(total_pages);
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(LoaderEvent::Progress(progress)) => state.update(progress),
+                Ok(LoaderEvent::Finished(Ok(posts))) => return Ok(Some(posts)),
+                Ok(LoaderEvent::Finished(Err(err))) => return Err(err.into()),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => bail!("数据加载线程异常中断"),
+            }
+        }
+
+        terminal.draw(|frame| state.draw(frame))?;
+
+        if event::poll(Duration::from_millis(80))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+            && is_quit_key(key.code, key.modifiers)
+        {
+            return Ok(None);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let config = parse_config()?;
-    let posts = XiaoquanClient::new(config)?.fetch()?;
+    let total_pages = config.pages.get();
+    let client = XiaoquanClient::new(config)?;
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let progress_tx = tx.clone();
+        let result = client
+            .fetch_timeline_with_progress(None, None, move |progress| {
+                let _ = progress_tx.send(LoaderEvent::Progress(progress));
+            })
+            .map(|page| page.posts);
+        let _ = tx.send(LoaderEvent::Finished(result));
+    });
 
     let mut terminal = TerminalGuard(ratatui::init());
+    let Some(posts) = run_loading(&mut terminal, &rx, total_pages)? else {
+        return Ok(());
+    };
+
     let mut app = App::new(posts);
     loop {
         terminal.draw(|frame| app.draw(frame))?;

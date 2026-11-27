@@ -78,6 +78,29 @@ pub struct TimelinePage {
     pub warnings: Vec<String>,
 }
 
+/// Progress updates emitted by [`crate::XiaoquanClient::fetch_timeline_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchProgress {
+    /// Fetching the initial home fresh key before requesting timeline pages.
+    FetchingFreshKey,
+    /// Fetching a timeline page (1-based `page` out of `total_pages`).
+    FetchingPage { page: usize, total_pages: usize },
+    /// Fetching comments for a post on the current page.
+    FetchingComments {
+        page: usize,
+        total_pages: usize,
+        post_id: u64,
+        comment_post_index: usize,
+        comment_post_total: usize,
+    },
+    /// Finished processing a timeline page.
+    PageCompleted {
+        page: usize,
+        total_pages: usize,
+        posts_loaded: usize,
+    },
+}
+
 pub(crate) fn normalize_author(raw: Option<&str>) -> String {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())

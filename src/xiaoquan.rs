@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    Comment, FreshKeyInfo, HotPost, Post, TimelinePage, Topic, non_empty_trimmed, normalize_author,
-    trim_in_place,
+    Comment, FetchProgress, FreshKeyInfo, HotPost, Post, TimelinePage, Topic, non_empty_trimmed,
+    normalize_author, trim_in_place,
 };
 
 const AES_KEY: &[u8; 16] = b"IVIVIV_LUYILAFEI";
@@ -529,15 +529,37 @@ impl XiaoquanClient {
         start_cursor: Option<i64>,
         since_id: Option<u64>,
     ) -> Result<TimelinePage> {
+        self.fetch_timeline_with_progress(start_cursor, since_id, |_| {})
+    }
+
+    /// Fetches timeline posts like [`Self::fetch_timeline`], invoking `on_progress`
+    /// as each stage (fresh key, timeline page, post comments) begins or completes.
+    ///
+    /// # Errors
+    /// Returns an error if a timeline page request fails, or if a post fails to
+    /// parse/decrypt when [`SyncConfig::skip_invalid`] is `false`.
+    pub fn fetch_timeline_with_progress<F>(
+        &self,
+        start_cursor: Option<i64>,
+        since_id: Option<u64>,
+        mut on_progress: F,
+    ) -> Result<TimelinePage>
+    where
+        F: FnMut(FetchProgress),
+    {
+        on_progress(FetchProgress::FetchingFreshKey);
         let fresh_key = self.fetch_home_freshkey()?;
         let mut cursor = start_cursor.map_or(Cursor::INITIAL, Cursor);
         let mut seen_ids = HashSet::new();
         let mut posts = Vec::new();
         let mut warnings = Vec::new();
         let mut next_cursor_out = None;
+        let total_pages = self.config.pages.get();
 
-        for page in 0..self.config.pages.get() {
-            if page > 0 {
+        for page_idx in 0..total_pages {
+            let page = page_idx + 1;
+            on_progress(FetchProgress::FetchingPage { page, total_pages });
+            if page_idx > 0 {
                 self.sleep_polite();
             }
 
@@ -548,14 +570,14 @@ impl XiaoquanClient {
             }
 
             // Cursor advances using the last non-pinned post's id (pinned posts have old ids).
-            let next_cursor = raw_posts
-                .iter()
-                .rev()
-                .find(|p| !p.is_pinned)
-                .or_else(|| raw_posts.last())
-                .and_then(|p| i64::try_from(p.id).ok())
-                .map(Cursor);
+            let next_cursor = next_page_cursor(&raw_posts);
+            let comment_post_total = if self.config.with_comments {
+                count_comment_targets(&raw_posts, &seen_ids, since_id)
+            } else {
+                0
+            };
 
+            let mut comment_post_index = 0;
             let mut reached_since = false;
 
             for raw in raw_posts {
@@ -586,22 +608,31 @@ impl XiaoquanClient {
                 };
 
                 if self.config.with_comments && commentsum > 0 {
+                    comment_post_index += 1;
+                    on_progress(FetchProgress::FetchingComments {
+                        page,
+                        total_pages,
+                        post_id: raw_id,
+                        comment_post_index,
+                        comment_post_total,
+                    });
                     self.sleep_polite();
-                    match self.fetch_post_comments_inner(raw_id, post_freshkey, commentsum) {
-                        Ok(comments) => {
-                            post.comment_count = comments.len();
-                            post.comments = comments;
-                        }
-                        Err(err) if self.config.skip_invalid => {
-                            warnings.push(format!(
-                                "failed to fetch comments for post id={raw_id}: {err}"
-                            ));
-                        }
-                        Err(err) => return Err(err),
-                    }
+                    self.attach_post_comments(
+                        &mut post,
+                        raw_id,
+                        post_freshkey,
+                        commentsum,
+                        &mut warnings,
+                    )?;
                 }
                 posts.push(post);
             }
+
+            on_progress(FetchProgress::PageCompleted {
+                page,
+                total_pages,
+                posts_loaded: posts.len(),
+            });
 
             if reached_since {
                 next_cursor_out = None;
@@ -626,6 +657,61 @@ impl XiaoquanClient {
             warnings,
         })
     }
+
+    fn attach_post_comments(
+        &self,
+        post: &mut Post,
+        post_id: u64,
+        fresh_key: FreshKey,
+        commentsum: u64,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        match self.fetch_post_comments_inner(post_id, fresh_key, commentsum) {
+            Ok(comments) => {
+                post.comment_count = comments.len();
+                post.comments = comments;
+            }
+            Err(err) if self.config.skip_invalid => {
+                warnings.push(format!(
+                    "failed to fetch comments for post id={post_id}: {err}"
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+}
+
+fn next_page_cursor(raw_posts: &[RawPost]) -> Option<Cursor> {
+    raw_posts
+        .iter()
+        .rev()
+        .find(|p| !p.is_pinned)
+        .or_else(|| raw_posts.last())
+        .and_then(|p| i64::try_from(p.id).ok())
+        .map(Cursor)
+}
+
+fn count_comment_targets(
+    raw_posts: &[RawPost],
+    seen_ids: &HashSet<u64>,
+    since_id: Option<u64>,
+) -> usize {
+    let mut preview_seen = seen_ids.clone();
+    raw_posts
+        .iter()
+        .filter(|raw| {
+            if !preview_seen.insert(raw.id) {
+                return false;
+            }
+            if let Some(cutoff) = since_id
+                && raw.id <= cutoff
+            {
+                return false;
+            }
+            raw.commentsum > 0
+        })
+        .count()
 }
 
 /// Decrypts an AES-128-CBC PKCS7 Base64-encoded post body in place.
@@ -1416,6 +1502,68 @@ mod tests {
                 hot: 999,
                 kind: "hot".to_owned(),
             }]
+        );
+    }
+
+    #[test]
+    fn fetch_timeline_with_progress_reports_stages() {
+        let page1 = format!(
+            r#"{{"code":1,"msg":"ok","data":{{"posts":[
+                {{"id":200,"name":"{SAMPLE_CIPHER}","createtime":1795795797,"commentsum":1,"freshkey":10}},
+                {{"id":199,"name":"{SAMPLE_CIPHER}","createtime":1795795797,"commentsum":0,"freshkey":11}}
+            ]}}}}"#
+        );
+        let detail = format!(
+            r#"{{"code":1,"msg":"ok","data":{{"postDtl":{{
+                "id":200,
+                "name":"{SAMPLE_CIPHER}",
+                "createtime":1795795797,
+                "commentsum":1,
+                "freshkey":10,
+                "comments":[
+                    {{"id":1,"name":"首评","username":"U","createtime":1795795800,"comments":[]}}
+                ]
+            }}}}}}"#
+        );
+
+        let (base, _reqs, handle) = spawn_mock_server(vec![
+            MockResponse::ok(r#"{"code":1,"msg":"ok","data":{"freshKey":42}}"#),
+            MockResponse::ok(page1),
+            MockResponse::ok(detail),
+        ]);
+
+        let mut cfg = test_config(&base);
+        cfg.with_comments = true;
+        let client = XiaoquanClient::new(cfg).unwrap();
+
+        let mut events = Vec::new();
+        let page = client
+            .fetch_timeline_with_progress(None, None, |p| events.push(p))
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(page.posts.len(), 2);
+        assert_eq!(
+            events,
+            vec![
+                FetchProgress::FetchingFreshKey,
+                FetchProgress::FetchingPage {
+                    page: 1,
+                    total_pages: 1,
+                },
+                FetchProgress::FetchingComments {
+                    page: 1,
+                    total_pages: 1,
+                    post_id: 200,
+                    comment_post_index: 1,
+                    comment_post_total: 1,
+                },
+                FetchProgress::PageCompleted {
+                    page: 1,
+                    total_pages: 1,
+                    posts_loaded: 2,
+                },
+            ]
         );
     }
 }
