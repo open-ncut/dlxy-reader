@@ -27,4 +27,4 @@ let posts = client.fetch()?;
 
 - [库使用指南](docs/api.md) — 方法、配置与增量拉取
 - [工作原理与边界](docs/how-it-works.md) — 请求链路、解密与注意事项
-- 调研记录：[抓包实验](docs/capture-experiment.md) · [小程序逆向](docs/reverse-engineering.md)
+- [小程序逆向记录](docs/reverse-engineering.md) — 加密算法与接口字段分析

@@ -1,9 +1,4 @@
 /target/
-/.venv/
-/.mitmproxy/
-/capture_logs/
-/testdata/captured_posts.jsonl
-__pycache__/
 *.db
 *.db-shm
 *.db-wal

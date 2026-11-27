@@ -31,14 +31,6 @@ fmt:
 demo *args:
     cargo run --example tui -- {{args}}
 
-# 解密并解包 V1MMWX 小程序包：just wxapkg <input.wxapkg> <outdir> <appid>
-wxapkg pkg outdir appid:
-    .venv/bin/python scripts/wxapkg.py all "{{pkg}}" "{{outdir}}" --appid "{{appid}}"
-
-# 把 capture_logs 中的抓包结果解密并导出为 JSONL
-decode-capture out="testdata/captured_posts.jsonl":
-    .venv/bin/python scripts/decode_capture.py --out "{{out}}"
-
 # 清理构建产物
 clean:
     cargo clean
