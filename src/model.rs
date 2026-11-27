@@ -7,11 +7,27 @@ pub const DEFAULT_AUTHOR: &str = "匿名同学";
 pub struct Post {
     pub id: String,
     pub author: String,
+    #[serde(default)]
+    pub author_id: Option<u64>,
+    #[serde(default)]
+    pub author_avatar: Option<String>,
     pub title: Option<String>,
+    #[serde(default)]
+    pub topic_id: Option<u64>,
     pub content: String,
     pub tags: Vec<String>,
     pub images: Vec<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub like_count: u64,
+    #[serde(default)]
+    pub hot: u64,
+    #[serde(default)]
+    pub fresh_key: i64,
     pub comment_count: usize,
     pub comments: Vec<Comment>,
 }
@@ -20,9 +36,46 @@ pub struct Post {
 pub struct Comment {
     pub id: String,
     pub post_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
     pub author: String,
     pub content: String,
+    #[serde(default)]
+    pub like_count: u64,
+    #[serde(default)]
+    pub images: Vec<String>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Topic {
+    pub id: u64,
+    pub name: String,
+    pub order: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotPost {
+    pub id: u64,
+    pub title: String,
+    pub hot: u64,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshKeyInfo {
+    pub fresh_key: i64,
+    pub comment_count: u64,
+    pub like_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelinePage {
+    pub posts: Vec<Post>,
+    pub next_cursor: Option<i64>,
+    pub warnings: Vec<String>,
 }
 
 pub(crate) fn normalize_author(raw: Option<&str>) -> String {
@@ -30,6 +83,12 @@ pub(crate) fn normalize_author(raw: Option<&str>) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_AUTHOR)
         .to_owned()
+}
+
+pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// Trims leading and trailing whitespace in place without reallocating.

@@ -1,5 +1,7 @@
+mod error;
 mod model;
 mod xiaoquan;
 
-pub use crate::model::{Comment, DEFAULT_AUTHOR, Post};
-pub use crate::xiaoquan::{SyncConfig, XiaoquanClient};
+pub use crate::error::{Error, Result};
+pub use crate::model::{Comment, DEFAULT_AUTHOR, FreshKeyInfo, HotPost, Post, TimelinePage, Topic};
+pub use crate::xiaoquan::{Endpoints, SyncConfig, XiaoquanClient};
