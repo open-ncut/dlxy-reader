@@ -10,7 +10,7 @@
 
 ```toml
 [dependencies]
-dlxy-reader = { git = "https://github.com/oak443/dlxy-scrape.git", branch = "main" }
+dlxy-reader = { git = "https://github.com/open-ncut/dlxy-reader.git", branch = "main" }
 ```
 
 ## 快速开始

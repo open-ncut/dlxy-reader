@@ -6,7 +6,7 @@
 
 ```toml
 [dependencies]
-dlxy-reader = { git = "https://github.com/oak443/dlxy-scrape.git", branch = "main" }
+dlxy-reader = { git = "https://github.com/open-ncut/dlxy-reader.git", branch = "main" }
 ```
 
 所有公开类型均在 crate 根部重新导出（`XiaoquanClient`、`SyncConfig`、`Endpoints`、`Post`、`Comment`、`TimelinePage`、`Topic`、`HotPost`、`FreshKeyInfo`、`FetchProgress`、`Error`、`Result`）。
