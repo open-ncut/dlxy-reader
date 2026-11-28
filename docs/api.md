@@ -1,56 +1,33 @@
-# 库使用指南
+# 使用指南
 
-`dlxy-reader`（代码导入名 `dlxy_reader`）通过 `SyncConfig` 配置参数，使用 `XiaoquanClient` 发起同步只读请求。
+导入名 `dlxy_reader`。用 `SyncConfig` 配参数，`XiaoquanClient` 拉数据，公开类型都在根目录导出。
 
-## 引入方式
-
-```toml
-[dependencies]
-dlxy-reader = { git = "https://github.com/open-ncut/dlxy-reader.git", branch = "main" }
-```
-
-所有公开类型均在 crate 根部重新导出（`XiaoquanClient`、`SyncConfig`、`Endpoints`、`Post`、`Comment`、`TimelinePage`、`Topic`、`HotPost`、`FreshKeyInfo`、`FetchProgress`、`Error`、`Result`）。
-
-## 核心方法
+## 常用方法
 
 | 方法 | 作用 |
 | :--- | :--- |
-| `fetch()` | 按配置拉时间线，返回 `Vec<Post>` |
-| `fetch_timeline(cursor, since_id)` | 断点/增量拉取，返回 `TimelinePage` |
-| `fetch_timeline_with_progress(cursor, since_id, cb)` | 同上，并在各阶段回调 `FetchProgress` |
-| `fetch_post_detail(id, fresh_key)` | 拉单帖详情和评论（`None` 自动拿 key） |
-| `fetch_post_comments(id, fresh_key)` | 只拉单帖全部评论（已按时间排序） |
-| `fetch_post_freshkey(id)` | 查单帖刷新令牌、评论数与点赞数 |
-| `fetch_topics()` / `fetch_top10()` | 拉话题分类 / 热门 Top 10 |
+| `fetch()` | 按配置拉时间线 |
+| `fetch_timeline(cursor, since_id)` | 翻页或增量拉取 |
+| `fetch_timeline_with_progress(...)` | 带进度回调的拉取 |
+| `fetch_post_detail(id, fresh_key)` | 拉单帖详情和评论 |
+| `fetch_post_comments(id, fresh_key)` | 只拉单帖全部评论 |
+| `fetch_post_freshkey(id)` | 查刷新令牌、评论和点赞数 |
+| `fetch_topics()` / `fetch_top10()` | 拉话题 / 热门前 10 |
 
-## 常用配置（`SyncConfig::default()`）
+## 常用配置（默认值）
 
-- `school_id: 12`（学校）、`topic_id: 0`（0 = 全部）、`pages: 1`（页数）
-- `with_comments: false`（是否顺带拉评论）、`all_comment_pages: true`（自动翻完评论）
-- `skip_invalid: false`（跳过坏数据并记入 `warnings`）
-- `delay: 800ms`（请求间隔）、`max_retries: 2`（自动重试次数）、`token: None`（可选登录态）
+`school_id: 12`、`topic_id: 0`（全部）、`pages: 1`、`with_comments: false`、`skip_invalid: false`、`delay: 800ms`、`max_retries: 2`、`token: None`。
 
-## 增量拉取示例
+## 增量拉取
 
 ```rust
 let mut cfg = SyncConfig::default();
 cfg.with_comments = true;
-cfg.skip_invalid = true;
-
-let client = XiaoquanClient::new(cfg)?;
-let page = client.fetch_timeline(None, Some(last_seen_id))?;
+let page = XiaoquanClient::new(cfg)?.fetch_timeline(None, Some(last_seen_id))?;
 ```
 
-超时、断连、429 和 5xx 会自动退避重试；业务侧可用 `err.is_retryable()` 判断。
+超时、断连、429 和 5xx 会自动重试（可用 `err.is_retryable()` 判断）。
 
-## 异步项目集成
+## 异步项目注意
 
-客户端使用 `reqwest` 的 `blocking` 模式。若下游运行在 Tokio 等异步运行时中，请将调用包装在 `spawn_blocking` 中执行，避免阻塞异步工作线程：
-
-```rust
-let posts = tokio::task::spawn_blocking(move || {
-    let client = XiaoquanClient::new(SyncConfig::default())?;
-    client.fetch()
-})
-.await??;
-```
+底层是阻塞请求，在 Tokio 中请用 `tokio::task::spawn_blocking` 包一层。
