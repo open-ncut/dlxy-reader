@@ -1054,7 +1054,8 @@ fn collect_comments(
         }
 
         trim_in_place(&mut raw.name);
-        if raw.name.is_empty() || !seen.insert(raw_id) {
+        let images = raw.myimages.into_vec();
+        if (raw.name.is_empty() && images.is_empty()) || !seen.insert(raw_id) {
             continue;
         }
 
@@ -1080,7 +1081,7 @@ fn collect_comments(
             author,
             content: raw.name,
             like_count: raw.zan,
-            images: raw.myimages.into_vec(),
+            images,
             created_at,
         });
     }
@@ -1345,6 +1346,42 @@ mod tests {
         assert_eq!(out[1].reply_to.as_deref(), Some("甲"));
         assert_eq!(out[1].like_count, 1);
         assert_eq!(out[1].images, vec!["https://a.example/c.jpg"]);
+    }
+
+    #[test]
+    fn preserves_image_only_comments_and_skips_truly_empty_comments() {
+        let json = r#"[
+            {
+                "id": 201,
+                "name": "   ",
+                "username": "图评用户",
+                "myimages": ["https://a.example/only-img.jpg"],
+                "createtime": 1795795900,
+                "comments": []
+            },
+            {
+                "id": 202,
+                "name": "   ",
+                "username": "空评论用户",
+                "myimages": [],
+                "createtime": 1795795910,
+                "comments": []
+            },
+            {
+                "id": 203,
+                "name": "",
+                "username": "无图空评论用户",
+                "createtime": 1795795920,
+                "comments": []
+            }
+        ]"#;
+        let raws: Vec<RawComment> = serde_json::from_str(json).unwrap();
+        let out = collect_comments(raws, "5840665").unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "201");
+        assert_eq!(out[0].author, "图评用户");
+        assert_eq!(out[0].content, "");
+        assert_eq!(out[0].images, vec!["https://a.example/only-img.jpg"]);
     }
 
     #[test]
