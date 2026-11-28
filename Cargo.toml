@@ -2,7 +2,7 @@
 name = "dlxy-reader"
 version = "0.1.0"
 edition = "2024"
-description = "Rust client library for scraping campus wall posts (with TUI demo)"
+description = "Rust client library for reading campus wall posts"
 
 [dependencies]
 aes = "0.8"

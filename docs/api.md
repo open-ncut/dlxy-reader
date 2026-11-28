@@ -1,6 +1,15 @@
 # 库使用指南
 
-用 `SyncConfig` 配参数，用 `XiaoquanClient` 发同步请求。
+`dlxy-reader`（代码导入名 `dlxy_reader`）通过 `SyncConfig` 配置参数，使用 `XiaoquanClient` 发起同步只读请求。
+
+## 引入方式
+
+```toml
+[dependencies]
+dlxy-reader = { git = "https://github.com/oak443/dlxy-scrape.git", branch = "main" }
+```
+
+所有公开类型均在 crate 根部重新导出（`XiaoquanClient`、`SyncConfig`、`Endpoints`、`Post`、`Comment`、`TimelinePage`、`Topic`、`HotPost`、`FreshKeyInfo`、`FetchProgress`、`Error`、`Result`）。
 
 ## 核心方法
 
@@ -33,3 +42,15 @@ let page = client.fetch_timeline(None, Some(last_seen_id))?;
 ```
 
 超时、断连、429 和 5xx 会自动退避重试；业务侧可用 `err.is_retryable()` 判断。
+
+## 异步项目集成
+
+客户端使用 `reqwest` 的 `blocking` 模式。若下游运行在 Tokio 等异步运行时中，请将调用包装在 `spawn_blocking` 中执行，避免阻塞异步工作线程：
+
+```rust
+let posts = tokio::task::spawn_blocking(move || {
+    let client = XiaoquanClient::new(SyncConfig::default())?;
+    client.fetch()
+})
+.await??;
+```
