@@ -1213,7 +1213,7 @@ mod tests {
     #[test]
     fn decrypts_real_xiaoquan_ciphertext() {
         let plain = decrypt_post_name(SAMPLE_CIPHER, Some(5_840_668)).unwrap();
-        assert!(!plain.is_empty());
+        assert_ne!(plain, "");
     }
 
     #[test]

@@ -135,7 +135,7 @@ mod tests {
 
         let mut empty = "   \t\n  ".to_owned();
         trim_in_place(&mut empty);
-        assert!(empty.is_empty());
+        assert_eq!(empty, "");
 
         let mut clean = "中文内容".to_owned();
         trim_in_place(&mut clean);
