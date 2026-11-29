@@ -26,6 +26,9 @@ const DEFAULT_WM_BASE: &str = "https://wm.dolacc.com";
 const DEFAULT_CDN_BASE: &str = "https://cdn5.dolacc.com/index.php/api";
 const DEFAULT_ALIPRO_BASE: &str = "https://alipro.dolacc.cn/api";
 
+/// Default school id: North China University of Technology (北方工业大学).
+pub const DEFAULT_SCHOOL_ID: u64 = 12;
+
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +84,7 @@ fn join_url(base: &str, path: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct SyncConfig {
+    /// School to read. Defaults to [`DEFAULT_SCHOOL_ID`] (`12`, North China University of Technology).
     pub school_id: u64,
     pub topic_id: u64,
     pub pages: NonZeroUsize,
@@ -98,7 +102,7 @@ pub struct SyncConfig {
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
-            school_id: 12,
+            school_id: DEFAULT_SCHOOL_ID,
             topic_id: 0,
             pages: NonZeroUsize::MIN,
             with_comments: false,
@@ -852,8 +856,12 @@ struct RawPost {
     user_id: i64,
     #[serde(default)]
     topic_id: i64,
-    #[serde(default, rename = "top", deserialize_with = "deserialize_top_flag")]
+    #[serde(default, rename = "top", deserialize_with = "deserialize_bool_flag")]
     is_pinned: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    majia: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    is_anonymous: bool,
     #[serde(default)]
     myimages: RawImages,
     #[serde(default)]
@@ -876,22 +884,25 @@ struct RawPost {
     comments: Vec<RawComment>,
 }
 
-fn deserialize_top_flag<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+fn deserialize_bool_flag<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum TopValue {
+    enum FlagValue {
         Str(String),
         Int(i64),
         Bool(bool),
     }
 
-    Ok(match Option::<TopValue>::deserialize(deserializer)? {
-        Some(TopValue::Str(s)) => s.trim() == "1",
-        Some(TopValue::Int(n)) => n == 1,
-        Some(TopValue::Bool(b)) => b,
+    Ok(match Option::<FlagValue>::deserialize(deserializer)? {
+        Some(FlagValue::Str(s)) => {
+            let trimmed = s.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        }
+        Some(FlagValue::Int(n)) => n != 0,
+        Some(FlagValue::Bool(b)) => b,
         None => false,
     })
 }
@@ -906,8 +917,11 @@ impl TryFrom<RawPost> for Post {
         }
 
         let author = normalize_author(raw.user.as_ref().and_then(|u| u.nickname.as_deref()));
-        let author_id = positive_id(raw.user_id)
+        let raw_author_id = positive_id(raw.user_id)
             .or_else(|| raw.user.as_ref().and_then(|u| u.id).and_then(positive_id));
+        let is_anonymous = raw.majia || raw.is_anonymous || raw_author_id.is_none();
+        // Privacy guardrail: never expose leaked upstream user_id on anonymous (`majia`) posts.
+        let author_id = if is_anonymous { None } else { raw_author_id };
         let author_avatar = non_empty_trimmed(raw.user.as_ref().and_then(|u| u.avatar.as_deref()));
 
         let topic_id = positive_id(raw.topic_id)
@@ -935,6 +949,7 @@ impl TryFrom<RawPost> for Post {
             author,
             author_id,
             author_avatar,
+            is_anonymous,
             title,
             topic_id,
             content,
@@ -986,6 +1001,8 @@ fn positive_id(id: i64) -> Option<u64> {
     u64::try_from(id).ok().filter(|&v| v > 0)
 }
 
+/// Intentionally omits upstream `openid` / `pt_openid` / `appopenid` fields
+/// so third-party `WeChat` identifiers are never deserialized or retained.
 #[derive(Debug, Deserialize)]
 struct RawUser {
     #[serde(default)]
@@ -1010,7 +1027,15 @@ struct RawComment {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    user_id: i64,
+    #[serde(default)]
     username: Option<String>,
+    #[serde(default)]
+    userimage: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    is_anonymous: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    majia: bool,
     #[serde(default)]
     user: Option<RawUser>,
     #[serde(default)]
@@ -1066,10 +1091,35 @@ fn collect_comments(
         };
         let reply_to = non_empty_trimmed(raw.touser.as_ref().and_then(|u| u.nickname.as_deref()));
 
-        let author = normalize_author(
-            raw.username
-                .as_deref()
-                .or_else(|| raw.user.as_ref().and_then(|u| u.nickname.as_deref())),
+        let raw_author_id = positive_id(raw.user_id)
+            .or_else(|| raw.user.as_ref().and_then(|u| u.id).and_then(positive_id));
+        let is_anonymous = raw.is_anonymous || raw.majia || raw_author_id.is_none();
+        // Privacy guardrail: never expose leaked upstream user_id on anonymous comments.
+        let author_id = if is_anonymous { None } else { raw_author_id };
+
+        let nested_nickname = raw
+            .user
+            .as_ref()
+            .and_then(|u| u.nickname.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let snapshot_username = raw
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // For non-anonymous comments, prefer current `user.nickname` over historical `username` snapshot.
+        let author = if is_anonymous {
+            normalize_author(snapshot_username.or(nested_nickname))
+        } else {
+            normalize_author(nested_nickname.or(snapshot_username))
+        };
+
+        let author_avatar = non_empty_trimmed(
+            raw.user
+                .as_ref()
+                .and_then(|u| u.avatar.as_deref())
+                .or(raw.userimage.as_deref()),
         );
         let created_at = epoch_to_utc(raw.createtime, "comment", raw_id)?;
 
@@ -1079,6 +1129,9 @@ fn collect_comments(
             parent_id,
             reply_to,
             author,
+            author_id,
+            author_avatar,
+            is_anonymous,
             content: raw.name,
             like_count: raw.zan,
             images,
@@ -1602,5 +1655,102 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn majia_post_strips_leaked_user_id_and_marks_anonymous() {
+        let json = format!(
+            r#"{{
+                "id": 5846601,
+                "user_id": 685985,
+                "majia": "1",
+                "name": "{SAMPLE_CIPHER}",
+                "createtime": 1795795797,
+                "user": {{"id": 685985, "nickname": "同学e4470e", "avatar": "https://a.example/av.jpg"}}
+            }}"#
+        );
+        let raw: RawPost = serde_json::from_str(&json).unwrap();
+        let post = Post::try_from(raw).unwrap();
+        assert!(post.is_anonymous);
+        assert_eq!(post.author_id, None);
+        assert_eq!(post.author, "同学e4470e");
+    }
+
+    #[test]
+    fn comments_extract_user_id_avatar_current_nickname_and_anonymity() {
+        let json = r#"[
+            {
+                "id": 15805550,
+                "name": "根评论",
+                "user_id": 427105,
+                "username": "ルルミミオ",
+                "userimage": "https://file.dolacc.com/root.jpg",
+                "is_anonymous": 0,
+                "majia": 0,
+                "user": null,
+                "createtime": 1795795800,
+                "comments": [
+                    {
+                        "id": 15805551,
+                        "name": "子评论昵称已更新",
+                        "user_id": 197369,
+                        "username": "旧快照昵称",
+                        "userimage": "https://file.dolacc.com/old.jpg",
+                        "is_anonymous": 0,
+                        "majia": 0,
+                        "comments_id": 15805550,
+                        "user": {
+                            "id": 197369,
+                            "nickname": "当前新昵称",
+                            "avatar": "https://file.dolacc.com/new.jpg",
+                            "openid": "should_be_ignored"
+                        },
+                        "createtime": 1795795810,
+                        "comments": []
+                    },
+                    {
+                        "id": 15805552,
+                        "name": "匿名马甲评论",
+                        "user_id": 999999,
+                        "username": "同学abcdef",
+                        "userimage": "https://file.dolacc.com/anon.jpg",
+                        "is_anonymous": 1,
+                        "majia": 1,
+                        "comments_id": 15805550,
+                        "createtime": 1795795820,
+                        "comments": []
+                    }
+                ]
+            }
+        ]"#;
+        let raws: Vec<RawComment> = serde_json::from_str(json).unwrap();
+        let out = collect_comments(raws, "5846601").unwrap();
+        assert_eq!(out.len(), 3);
+
+        assert_eq!(out[0].author_id, Some(427_105));
+        assert_eq!(
+            out[0].author_avatar.as_deref(),
+            Some("https://file.dolacc.com/root.jpg")
+        );
+        assert!(!out[0].is_anonymous);
+        assert_eq!(out[0].author, "ルルミミオ");
+
+        assert_eq!(out[1].author_id, Some(197_369));
+        assert_eq!(out[1].author, "当前新昵称");
+        assert_eq!(
+            out[1].author_avatar.as_deref(),
+            Some("https://file.dolacc.com/new.jpg")
+        );
+        assert!(!out[1].is_anonymous);
+
+        assert!(out[2].is_anonymous);
+        assert_eq!(out[2].author_id, None);
+        assert_eq!(out[2].author, "同学abcdef");
+    }
+
+    #[test]
+    fn default_config_targets_ncut() {
+        assert_eq!(SyncConfig::default().school_id, 12);
+        assert_eq!(DEFAULT_SCHOOL_ID, 12);
     }
 }

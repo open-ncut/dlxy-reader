@@ -6,4 +6,4 @@ pub use crate::error::{Error, Result};
 pub use crate::model::{
     Comment, DEFAULT_AUTHOR, FetchProgress, FreshKeyInfo, HotPost, Post, TimelinePage, Topic,
 };
-pub use crate::xiaoquan::{Endpoints, SyncConfig, XiaoquanClient};
+pub use crate::xiaoquan::{DEFAULT_SCHOOL_ID, Endpoints, SyncConfig, XiaoquanClient};

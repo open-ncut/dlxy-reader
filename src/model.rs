@@ -11,6 +11,8 @@ pub struct Post {
     pub author_id: Option<u64>,
     #[serde(default)]
     pub author_avatar: Option<String>,
+    #[serde(default)]
+    pub is_anonymous: bool,
     pub title: Option<String>,
     #[serde(default)]
     pub topic_id: Option<u64>,
@@ -41,6 +43,12 @@ pub struct Comment {
     #[serde(default)]
     pub reply_to: Option<String>,
     pub author: String,
+    #[serde(default)]
+    pub author_id: Option<u64>,
+    #[serde(default)]
+    pub author_avatar: Option<String>,
+    #[serde(default)]
+    pub is_anonymous: bool,
     pub content: String,
     #[serde(default)]
     pub like_count: u64,
