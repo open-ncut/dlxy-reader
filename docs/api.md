@@ -16,7 +16,7 @@
 
 ## 常用配置（默认值）
 
-`school_id: 12`、`topic_id: 0`（全部）、`pages: 1`、`with_comments: false`、`skip_invalid: false`、`delay: 800ms`、`max_retries: 2`、`token: None`。
+`school_id: 12`（北方工业大学）、`topic_id: 0`（全部）、`pages: 1`、`with_comments: false`、`skip_invalid: false`、`delay: 800ms`、`max_retries: 2`、`token: None`。
 
 ## 增量拉取
 
