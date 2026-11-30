@@ -1,5 +1,7 @@
 # dlxy-reader
 
+[![CI](https://github.com/open-ncut/dlxy-reader/actions/workflows/ci.yml/badge.svg)](https://github.com/open-ncut/dlxy-reader/actions/workflows/ci.yml)
+
 读取哆啦校圈帖子的 Rust 只读库。支持拉时间线、帖子详情、评论、话题和热榜，正文会自动解密。
 
 ## 添加依赖
