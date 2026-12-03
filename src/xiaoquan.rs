@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -91,6 +91,9 @@ pub struct SyncConfig {
     pub with_comments: bool,
     pub all_comment_pages: bool,
     pub max_comment_pages: usize,
+    /// Optional map of `post_id -> fresh_key` for posts whose comments are already synced.
+    /// When a timeline post has a positive `fresh_key` matching this map, comment fetching is skipped.
+    pub known_post_fresh_keys: HashMap<u64, i64>,
     pub skip_invalid: bool,
     pub max_retries: u32,
     pub delay: Duration,
@@ -107,7 +110,8 @@ impl Default for SyncConfig {
             pages: NonZeroUsize::MIN,
             with_comments: false,
             all_comment_pages: true,
-            max_comment_pages: 20,
+            max_comment_pages: 1000,
+            known_post_fresh_keys: HashMap::new(),
             skip_invalid: false,
             max_retries: 2,
             delay: Duration::from_millis(800),
@@ -331,6 +335,7 @@ impl XiaoquanClient {
         post_id: u64,
         expected_total: u64,
         initial_roots: Vec<RawComment>,
+        mut warnings: Option<&mut Vec<String>>,
     ) -> Result<Vec<Comment>> {
         let mut last_root_id = initial_roots.last().map(|c| c.id);
         let mut all_roots = initial_roots;
@@ -338,10 +343,17 @@ impl XiaoquanClient {
         if self.config.all_comment_pages && self.config.max_comment_pages > 0 {
             let mut pages_fetched = 0;
             while let Some(start_id) = last_root_id {
-                if pages_fetched >= self.config.max_comment_pages {
+                let fetched_count = count_raw_comments(&all_roots);
+                if expected_total > 0 && fetched_count >= expected_total {
                     break;
                 }
-                if expected_total > 0 && count_raw_comments(&all_roots) >= expected_total {
+                if pages_fetched >= self.config.max_comment_pages {
+                    if let Some(warnings) = warnings.as_deref_mut() {
+                        warnings.push(format!(
+                            "post id={post_id} comments truncated at max_comment_pages={} (fetched={fetched_count}, expected={expected_total})",
+                            self.config.max_comment_pages,
+                        ));
+                    }
                     break;
                 }
 
@@ -406,7 +418,7 @@ impl XiaoquanClient {
         initial_roots.extend(data.comments);
 
         let mut post = Post::try_from(data.post_dtl)?;
-        let comments = self.collect_all_comments(post_id, expected_total, initial_roots)?;
+        let comments = self.collect_all_comments(post_id, expected_total, initial_roots, None)?;
         post.comment_count = comments.len();
         post.comments = comments;
         Ok(post)
@@ -421,7 +433,7 @@ impl XiaoquanClient {
     /// Returns an error if any API request fails, returns a non-success status,
     /// or contains invalid comment timestamps.
     pub fn fetch_post_comments(&self, post_id: u64, fresh_key: i64) -> Result<Vec<Comment>> {
-        self.fetch_post_comments_inner(post_id, FreshKey(fresh_key), 0)
+        self.fetch_post_comments_inner(post_id, FreshKey(fresh_key), 0, None)
     }
 
     fn fetch_post_comments_inner(
@@ -429,12 +441,13 @@ impl XiaoquanClient {
         post_id: u64,
         fresh_key: FreshKey,
         hint_commentsum: u64,
+        warnings: Option<&mut Vec<String>>,
     ) -> Result<Vec<Comment>> {
         let mut data = self.fetch_post_detail_raw(post_id, fresh_key)?;
         let expected_total = data.post_dtl.commentsum.max(hint_commentsum);
         let mut initial_roots = std::mem::take(&mut data.post_dtl.comments);
         initial_roots.extend(data.comments);
-        self.collect_all_comments(post_id, expected_total, initial_roots)
+        self.collect_all_comments(post_id, expected_total, initial_roots, warnings)
     }
 
     /// Fetches all available topics for [`SyncConfig::school_id`].
@@ -575,11 +588,7 @@ impl XiaoquanClient {
 
             // Cursor advances using the last non-pinned post's id (pinned posts have old ids).
             let next_cursor = next_page_cursor(&raw_posts);
-            let comment_post_total = if self.config.with_comments {
-                count_comment_targets(&raw_posts, &seen_ids, since_id)
-            } else {
-                0
-            };
+            let comment_post_total = self.count_comment_targets(&raw_posts, &seen_ids, since_id);
 
             let mut comment_post_index = 0;
             let mut reached_since = false;
@@ -611,7 +620,7 @@ impl XiaoquanClient {
                     Err(err) => return Err(err),
                 };
 
-                if self.config.with_comments && commentsum > 0 {
+                if self.should_fetch_comments(raw_id, commentsum, post_freshkey) {
                     comment_post_index += 1;
                     on_progress(FetchProgress::FetchingComments {
                         page,
@@ -670,7 +679,7 @@ impl XiaoquanClient {
         commentsum: u64,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
-        match self.fetch_post_comments_inner(post_id, fresh_key, commentsum) {
+        match self.fetch_post_comments_inner(post_id, fresh_key, commentsum, Some(warnings)) {
             Ok(comments) => {
                 post.comment_count = comments.len();
                 post.comments = comments;
@@ -684,6 +693,49 @@ impl XiaoquanClient {
         }
         Ok(())
     }
+
+    fn should_fetch_comments(&self, post_id: u64, commentsum: u64, fresh_key: FreshKey) -> bool {
+        self.config.with_comments
+            && commentsum > 0
+            && !is_fresh_key_known(post_id, fresh_key, &self.config.known_post_fresh_keys)
+    }
+
+    fn count_comment_targets(
+        &self,
+        raw_posts: &[RawPost],
+        seen_ids: &HashSet<u64>,
+        since_id: Option<u64>,
+    ) -> usize {
+        if !self.config.with_comments {
+            return 0;
+        }
+        let mut preview_seen = seen_ids.clone();
+        raw_posts
+            .iter()
+            .filter(|raw| {
+                if !preview_seen.insert(raw.id) {
+                    return false;
+                }
+                if let Some(cutoff) = since_id
+                    && raw.id <= cutoff
+                {
+                    return false;
+                }
+                self.should_fetch_comments(raw.id, raw.commentsum, raw.freshkey)
+            })
+            .count()
+    }
+}
+
+fn is_fresh_key_known(
+    post_id: u64,
+    fresh_key: FreshKey,
+    known_post_fresh_keys: &HashMap<u64, i64>,
+) -> bool {
+    fresh_key.0 > 0
+        && known_post_fresh_keys
+            .get(&post_id)
+            .is_some_and(|&known| known == fresh_key.0)
 }
 
 fn next_page_cursor(raw_posts: &[RawPost]) -> Option<Cursor> {
@@ -694,28 +746,6 @@ fn next_page_cursor(raw_posts: &[RawPost]) -> Option<Cursor> {
         .or_else(|| raw_posts.last())
         .and_then(|p| i64::try_from(p.id).ok())
         .map(Cursor)
-}
-
-fn count_comment_targets(
-    raw_posts: &[RawPost],
-    seen_ids: &HashSet<u64>,
-    since_id: Option<u64>,
-) -> usize {
-    let mut preview_seen = seen_ids.clone();
-    raw_posts
-        .iter()
-        .filter(|raw| {
-            if !preview_seen.insert(raw.id) {
-                return false;
-            }
-            if let Some(cutoff) = since_id
-                && raw.id <= cutoff
-            {
-                return false;
-            }
-            raw.commentsum > 0
-        })
-        .count()
 }
 
 /// Decrypts an AES-128-CBC PKCS7 Base64-encoded post body in place.
@@ -1750,7 +1780,136 @@ mod tests {
 
     #[test]
     fn default_config_targets_ncut() {
-        assert_eq!(SyncConfig::default().school_id, 12);
+        let cfg = SyncConfig::default();
+        assert_eq!(cfg.school_id, 12);
         assert_eq!(DEFAULT_SCHOOL_ID, 12);
+        assert!(cfg.max_comment_pages >= 1000);
+    }
+
+    #[test]
+    fn paginates_past_20_comment_pages_by_default() {
+        // 20 initial roots + 25 pages * 5 roots = 145 roots (> old 120 cap).
+        let make_comment = |id: u64| {
+            format!(
+                r#"{{"id":{id},"name":"c{id}","username":"u","createtime":{},"comments":[]}}"#,
+                1_795_795_800 + id
+            )
+        };
+        let initial_comments: Vec<String> = (1..=20).map(make_comment).collect();
+        let detail = format!(
+            r#"{{"code":1,"msg":"ok","data":{{"postDtl":{{
+                "id":651140,
+                "name":"{SAMPLE_CIPHER}",
+                "createtime":1795795797,
+                "commentsum":145,
+                "freshkey":1962,
+                "comments":[{}]
+            }}}}}}"#,
+            initial_comments.join(",")
+        );
+
+        let mut responses = vec![MockResponse::ok(detail)];
+        for page in 0..25_u64 {
+            let start = 21 + page * 5;
+            let batch: Vec<String> = (start..start + 5).map(make_comment).collect();
+            responses.push(MockResponse::ok(format!(
+                r#"{{"code":1,"msg":"ok","data":{{"comments":[{}]}}}}"#,
+                batch.join(",")
+            )));
+        }
+
+        let (base, reqs, handle) = spawn_mock_server(responses);
+        let client = XiaoquanClient::new(test_config(&base)).unwrap();
+        let comments = client.fetch_post_comments(651_140, 1962).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(comments.len(), 145);
+        assert_eq!(reqs.lock().unwrap().len(), 26);
+    }
+
+    #[test]
+    fn warns_when_comments_are_truncated_by_max_comment_pages() {
+        let page1 = format!(
+            r#"{{"code":1,"msg":"ok","data":{{"posts":[
+                {{"id":651140,"name":"{SAMPLE_CIPHER}","top":"1","createtime":1795795797,"commentsum":20,"freshkey":5}}
+            ]}}}}"#
+        );
+        let detail = format!(
+            r#"{{"code":1,"msg":"ok","data":{{"postDtl":{{
+                "id":651140,
+                "name":"{SAMPLE_CIPHER}",
+                "createtime":1795795797,
+                "commentsum":20,
+                "freshkey":5,
+                "comments":[
+                    {{"id":1,"name":"c1","username":"u","createtime":1795795801,"comments":[]}}
+                ]
+            }}}}}}"#
+        );
+        let cpage1 = r#"{"code":1,"msg":"ok","data":{"comments":[
+            {"id":2,"name":"c2","username":"u","createtime":1795795802,"comments":[]}
+        ]}}"#;
+
+        let (base, _reqs, handle) = spawn_mock_server(vec![
+            MockResponse::ok(r#"{"code":1,"msg":"ok","data":{"freshKey":1}}"#),
+            MockResponse::ok(page1),
+            MockResponse::ok(detail),
+            MockResponse::ok(cpage1),
+        ]);
+
+        let mut cfg = test_config(&base);
+        cfg.with_comments = true;
+        cfg.max_comment_pages = 1;
+        let client = XiaoquanClient::new(cfg).unwrap();
+        let result = client.fetch_timeline(None, None).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(result.posts.len(), 1);
+        assert_eq!(result.posts[0].comments.len(), 2);
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("651140"));
+        assert!(result.warnings[0].contains("truncated"));
+    }
+
+    #[test]
+    fn skips_comments_when_post_fresh_key_is_unchanged() {
+        let page1 = format!(
+            r#"{{"code":1,"msg":"ok","data":{{"posts":[
+                {{"id":651140,"name":"{SAMPLE_CIPHER}","top":"1","createtime":1795795797,"commentsum":1418,"freshkey":1961}},
+                {{"id":5888355,"name":"{SAMPLE_CIPHER}","top":"0","createtime":1795795900,"commentsum":1,"freshkey":4}}
+            ]}}}}"#
+        );
+        let detail_changed = format!(
+            r#"{{"code":1,"msg":"ok","data":{{"postDtl":{{
+                "id":5888355,
+                "name":"{SAMPLE_CIPHER}",
+                "createtime":1795795900,
+                "commentsum":1,
+                "freshkey":4,
+                "comments":[
+                    {{"id":99,"name":"new reply","username":"u","createtime":1795795910,"comments":[]}}
+                ]
+            }}}}}}"#
+        );
+
+        let (base, reqs, handle) = spawn_mock_server(vec![
+            MockResponse::ok(r#"{"code":1,"msg":"ok","data":{"freshKey":1}}"#),
+            MockResponse::ok(page1),
+            MockResponse::ok(detail_changed),
+        ]);
+
+        let mut cfg = test_config(&base);
+        cfg.with_comments = true;
+        cfg.known_post_fresh_keys.insert(651_140, 1961);
+        cfg.known_post_fresh_keys.insert(5_888_355, 3); // stale -> should fetch
+
+        let client = XiaoquanClient::new(cfg).unwrap();
+        let result = client.fetch_timeline(None, None).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(result.posts.len(), 2);
+        assert!(result.posts[0].comments.is_empty());
+        assert_eq!(result.posts[1].comments.len(), 1);
+        assert_eq!(reqs.lock().unwrap().len(), 3);
     }
 }
